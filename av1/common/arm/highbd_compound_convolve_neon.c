@@ -10,7 +10,11 @@
  */
 
 #include <assert.h>
+#include <stddef.h>
 #include <arm_neon.h>
+#if defined(__riscv_vector)
+#include <riscv_vector.h>
+#endif
 
 #include "config/aom_config.h"
 #include "config/av1_rtcd.h"
@@ -816,15 +820,69 @@ static inline void highbd_12_dist_wtd_convolve_y_4tap_neon(
   }
 }
 
+#if defined(__riscv_vector)
+static inline vint32m1_t highbd_convolve4_4_mac_rvv(vint32m1_t acc,
+                                                    const vint16m1_t samples,
+                                                    const int16_t coeff,
+                                                    const size_t vl) {
+  const vint16m1_t coeff_vec = __riscv_vmv_v_x_i16m1(coeff, vl);
+  const vint32m2_t product =
+      __riscv_vwmul_vv_i32m2(samples, coeff_vec, vl);
+  const vint32m1_t product_trunc =
+      __riscv_vlmul_trunc_v_i32m2_i32m1(product);
+  return __riscv_vadd_vv_i32m1(acc, product_trunc, vl);
+}
+#endif
+
 static inline uint16x4_t highbd_convolve4_4(
     const int16x4_t s0, const int16x4_t s1, const int16x4_t s2,
     const int16x4_t s3, const int16x4_t filter, const int32x4_t offset) {
+#if defined(__riscv_vector)
+  const size_t vl = __riscv_vsetvl_e16m1(4);
+  const vint16m1_t s0_vec =
+      __riscv_vle16_v_i16m1((const int16_t *)&s0, vl);
+  const vint16m1_t s1_vec =
+      __riscv_vle16_v_i16m1((const int16_t *)&s1, vl);
+  const vint16m1_t s2_vec =
+      __riscv_vle16_v_i16m1((const int16_t *)&s2, vl);
+  const vint16m1_t s3_vec =
+      __riscv_vle16_v_i16m1((const int16_t *)&s3, vl);
+  const int32_t *offset_ptr = (const int32_t *)&offset;
+  vint32m1_t sum = __riscv_vle32_v_i32m1(offset_ptr, vl);
+  const int16_t *filter_vals = (const int16_t *)&filter;
+
+  sum = highbd_convolve4_4_mac_rvv(sum, s0_vec, filter_vals[0], vl);
+  sum = highbd_convolve4_4_mac_rvv(sum, s1_vec, filter_vals[1], vl);
+  sum = highbd_convolve4_4_mac_rvv(sum, s2_vec, filter_vals[2], vl);
+  sum = highbd_convolve4_4_mac_rvv(sum, s3_vec, filter_vals[3], vl);
+
+#if ROUND0_BITS > 0
+  sum = __riscv_vadd_vx_i32m1(sum, (1 << (ROUND0_BITS - 1)), vl);
+#endif
+  sum = __riscv_vsra_vx_i32m1(sum, ROUND0_BITS, vl);
+  sum = __riscv_vmax_vx_i32m1(sum, 0, vl);
+  sum = __riscv_vmin_vx_i32m1(sum, (1 << 16) - 1, vl);
+
+  int32_t narrowed[4];
+  __riscv_vse32_v_i32m1(narrowed, sum, vl);
+
+  union {
+    uint16_t lanes[4];
+    uint16x4_t vec;
+  } result;
+
+  for (int i = 0; i < 4; ++i) {
+    result.lanes[i] = (uint16_t)narrowed[i];
+  }
+  return result.vec;
+#else
   int32x4_t sum = vmlal_lane_s16(offset, s0, filter, 0);
   sum = vmlal_lane_s16(sum, s1, filter, 1);
   sum = vmlal_lane_s16(sum, s2, filter, 2);
   sum = vmlal_lane_s16(sum, s3, filter, 3);
 
   return vqshrun_n_s32(sum, ROUND0_BITS);
+#endif
 }
 
 static inline uint16x8_t highbd_convolve4_8(
